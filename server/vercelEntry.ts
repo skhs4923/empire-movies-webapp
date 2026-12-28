@@ -1,5 +1,5 @@
 import express from 'express';
-import { registerMovieApiRoutes } from '../server/movieApi.ts';
+import { registerMovieApiRoutes } from './movieApi.ts';
 
 const app = express();
 app.disable('x-powered-by');
