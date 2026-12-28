@@ -1,0 +1,493 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Empire Movies
+// ===============================================================
+//
+// Aligned with firebase-blueprint.json and src/hooks/useLibrary.ts.
+// Ownership is strictly path-scoped to /users/{userId}.
+// Reads require authentication and UID match; all writes additionally
+// require request.auth.token.get('email_verified', false) == true.
+//
+// Parent existence note: Subcollection writes do NOT call exists() on
+// /users/{userId} (or on parent collection docs for collection items)
+// because useLibrary.ts fires the parent profile merge non-blockingly on
+// auth state change; checking exists() would cause first-action race
+// failures and add an extra billed read per write.
+//
+// Collection: /users/{userId}
+// Document ID: Firebase Auth UID (1..128 chars)
+// Fields:
+//   - displayName: string (required, 1..120 chars)
+//   - photoURL: string | null (optional, https URL <= 500 chars)
+//   - updatedAt: timestamp (optional, == request.time on create, unchanged or request.time on update)
+//
+// Collection: /users/{userId}/watchlist/{docId}
+// Document ID: sanitized movie ID (1..128 chars, [A-Za-z0-9_.:-]+)
+// Fields:
+//   - movieId: string (required, immutable on update, valid source:id <= 160 chars matching source prefix)
+//   - title: string (required, 1..160 chars)
+//   - year: int | null (optional, 1870..2100)
+//   - posterUrl: string | null (optional, https URL <= 600 chars)
+//   - source: string (required, enum: archive|wikimedia|youtube|sample)
+//   - availability: string (required, must equal watch_free)
+//   - genres: list<string> (optional, <= 6 items, each 1..40 chars)
+//   - addedAt: int (required, epoch ms in [2020-01-01, request.time + 5m])
+//   - createdAt: timestamp (optional, == request.time on create, immutable on update)
+//   - updatedAt: timestamp (optional, == request.time on create, unchanged or request.time on update)
+//
+// Collection: /users/{userId}/collections/{colId}
+// Document ID: collection ID matching `id` field (e.g. col_<epoch>)
+// Fields:
+//   - id: string (required, immutable on update, must equal colId)
+//   - name: string (required, 1..60 chars)
+//   - description: string (optional, 0..200 chars)
+//   - movieIds: list<string> (required, <= 20 items; every element validated as a valid movie ID)
+//   - itemCount: int (optional, 0..200)
+//   - createdAt: int (required, immutable on update, epoch ms)
+//   - updatedAt: int (required, epoch ms >= createdAt)
+//   - serverCreatedAt: timestamp (optional, == request.time on create, immutable on update)
+//   - serverUpdatedAt: timestamp (optional, == request.time on create, unchanged or request.time on update)
+//
+// Collection: /users/{userId}/collections/{colId}/items/{docId}
+// Document ID: sanitized movie ID (1..128 chars, [A-Za-z0-9_.:-]+)
+// Fields:
+//   - movieId: string (required, immutable on update, valid source:id <= 160 chars)
+//   - addedAt: int (required, epoch ms in [2020-01-01, request.time + 5m])
+//
+// Collection: /users/{userId}/continueWatching/{docId}
+// Document ID: sanitized movie ID (1..128 chars, [A-Za-z0-9_.:-]+)
+// Fields:
+//   - movieId: string (required, immutable on update, valid source:id <= 160 chars matching source prefix)
+//   - title: string (required, 1..160 chars)
+//   - year: int | null (optional, 1870..2100)
+//   - posterUrl: string | null (optional, https URL <= 600 chars)
+//   - source: string (required, enum: archive|wikimedia|youtube|sample)
+//   - availability: string (required, must equal watch_free)
+//   - positionSec: int (required, 0..86400, <= durationSec + 60 when durationSec > 0)
+//   - durationSec: int (required, 0..86400)
+//   - updatedAt: int (required, epoch ms)
+//
+// Collection: /users/{userId}/watchHistory/{docId}
+// Document ID: sanitized movie ID (1..128 chars, [A-Za-z0-9_.:-]+)
+// Fields:
+//   - movieId: string (required, immutable on update, valid source:id <= 160 chars matching source prefix)
+//   - title: string (required, 1..160 chars)
+//   - year: int | null (optional, 1870..2100)
+//   - posterUrl: string | null (optional, https URL <= 600 chars)
+//   - source: string (required, enum: archive|wikimedia|youtube|sample)
+//   - availability: string (required, must equal watch_free)
+//   - watchedAt: int (required, epoch ms)
+//   - completedPercent: int (required, 0..100)
+//
+// Collection: /users/{userId}/searchHistory/{docId}
+// Document ID: 1..128 chars, [A-Za-z0-9_.:-]+
+// Fields:
+//   - query: string (required, 1..120 chars)
+//   - searchedAt: int (required, epoch ms)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Helper Functions
+    // ---------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && request.auth.token.get('email_verified', false) == true;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidDocId(docId) {
+      return docId is string &&
+        docId.size() >= 1 &&
+        docId.size() <= 128 &&
+        docId.matches('^[A-Za-z0-9_.:-]+$');
+    }
+
+    function isValidMovieId(movieId) {
+      return movieId is string &&
+        movieId.size() >= 1 &&
+        movieId.size() <= 160 &&
+        movieId.matches("^(archive|wikimedia|youtube|sample):[A-Za-z0-9_.%~!*()'+:,-]+$");
+    }
+
+    function movieIdMatchesSource(movieId, source) {
+      return movieId.matches('^' + source + ':.*');
+    }
+
+    // Strict HTTPS URL: valid DNS labels, optional TCP port 1..65535 (no leading zero),
+    // and printable non-whitespace ASCII only in path/query/fragment (excludes spaces,
+    // tabs, CR/LF, and control characters 0x00-0x1F / 0x7F).
+    function isValidHttpsUrl(url, maxLen) {
+      return url is string &&
+        url.size() >= 10 &&
+        url.size() <= maxLen &&
+        url.matches('^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][!-~]*)?$');
+    }
+
+    // Client numeric epoch milliseconds: >= 2020-01-01T00:00:00Z and <= now + 5m skew.
+    function isValidEpochMs(val) {
+      return val is int &&
+        val >= 1577836800000 &&
+        val <= request.time.toMillis() + 300000;
+    }
+
+    function isValidOptionalYear(data) {
+      return !('year' in data) ||
+        data.year == null ||
+        (data.year is int && data.year >= 1870 && data.year <= 2100);
+    }
+
+    function isValidOptionalPosterUrl(data) {
+      return !('posterUrl' in data) ||
+        data.posterUrl == null ||
+        isValidHttpsUrl(data.posterUrl, 600);
+    }
+
+    function isValidSource(source) {
+      return source is string &&
+        source in ['archive', 'wikimedia', 'youtube', 'sample'];
+    }
+
+    function isValidAvailability(availability) {
+      return availability is string &&
+        availability == 'watch_free';
+    }
+
+    function isValidGenreAt(genres, idx) {
+      return genres.size() <= idx || isNonEmptyString(genres[idx], 40);
+    }
+
+    function isValidGenresList(genres) {
+      return genres is list &&
+        genres.size() <= 6 &&
+        isValidGenreAt(genres, 0) &&
+        isValidGenreAt(genres, 1) &&
+        isValidGenreAt(genres, 2) &&
+        isValidGenreAt(genres, 3) &&
+        isValidGenreAt(genres, 4) &&
+        isValidGenreAt(genres, 5);
+    }
+
+    function isValidMovieIdAt(ids, idx) {
+      return ids.size() <= idx || isValidMovieId(ids[idx]);
+    }
+
+    // Unrolled validation of every element (indices 0..19) since CEL lacks iteration.
+    function isValidMovieIdsList(ids) {
+      return ids is list &&
+        ids.size() <= 20 &&
+        isValidMovieIdAt(ids, 0) &&
+        isValidMovieIdAt(ids, 1) &&
+        isValidMovieIdAt(ids, 2) &&
+        isValidMovieIdAt(ids, 3) &&
+        isValidMovieIdAt(ids, 4) &&
+        isValidMovieIdAt(ids, 5) &&
+        isValidMovieIdAt(ids, 6) &&
+        isValidMovieIdAt(ids, 7) &&
+        isValidMovieIdAt(ids, 8) &&
+        isValidMovieIdAt(ids, 9) &&
+        isValidMovieIdAt(ids, 10) &&
+        isValidMovieIdAt(ids, 11) &&
+        isValidMovieIdAt(ids, 12) &&
+        isValidMovieIdAt(ids, 13) &&
+        isValidMovieIdAt(ids, 14) &&
+        isValidMovieIdAt(ids, 15) &&
+        isValidMovieIdAt(ids, 16) &&
+        isValidMovieIdAt(ids, 17) &&
+        isValidMovieIdAt(ids, 18) &&
+        isValidMovieIdAt(ids, 19);
+    }
+
+    function isValidUpdatedTimestampOnUpdate(data, existing, updatedKey) {
+      return !(updatedKey in data)
+        ? !(updatedKey in existing)
+        : (
+            data[updatedKey] == request.time ||
+            (updatedKey in existing && data[updatedKey] == existing[updatedKey])
+          );
+    }
+
+    function isValidServerTimestampsOnCreate(data, createdKey, updatedKey) {
+      return (!(createdKey in data) || data[createdKey] == request.time) &&
+        (!(updatedKey in data) || data[updatedKey] == request.time);
+    }
+
+    function isValidServerTimestampsOnUpdate(data, existing, createdKey, updatedKey) {
+      return (
+        (createdKey in existing)
+          ? (createdKey in data && data[createdKey] == existing[createdKey])
+          : (!(createdKey in data) || data[createdKey] == request.time)
+      ) && isValidUpdatedTimestampOnUpdate(data, existing, updatedKey);
+    }
+
+    // ---------------------------------------------------------------
+    // Domain Validators (invoked on BOTH create and update)
+    // ---------------------------------------------------------------
+
+    function isValidUserProfile(data) {
+      return hasRequiredFields(data, ['displayName']) &&
+        hasOnlyAllowedFields(data, ['displayName', 'photoURL', 'updatedAt']) &&
+        isNonEmptyString(data.displayName, 120) &&
+        (!('photoURL' in data) || data.photoURL == null || isValidHttpsUrl(data.photoURL, 500)) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidWatchlistItem(data) {
+      return hasRequiredFields(data, ['movieId', 'title', 'source', 'availability', 'addedAt']) &&
+        hasOnlyAllowedFields(data, [
+          'movieId',
+          'title',
+          'year',
+          'posterUrl',
+          'source',
+          'availability',
+          'genres',
+          'addedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidSource(data.source) &&
+        isValidMovieId(data.movieId) &&
+        movieIdMatchesSource(data.movieId, data.source) &&
+        isNonEmptyString(data.title, 160) &&
+        isValidOptionalYear(data) &&
+        isValidOptionalPosterUrl(data) &&
+        isValidAvailability(data.availability) &&
+        (!('genres' in data) || isValidGenresList(data.genres)) &&
+        isValidEpochMs(data.addedAt) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidMovieCollection(data, colId) {
+      return hasRequiredFields(data, ['id', 'name', 'movieIds', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, [
+          'id',
+          'name',
+          'description',
+          'movieIds',
+          'itemCount',
+          'createdAt',
+          'updatedAt',
+          'serverCreatedAt',
+          'serverUpdatedAt'
+        ]) &&
+        isValidDocId(data.id) &&
+        data.id == colId &&
+        isNonEmptyString(data.name, 60) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 200)) &&
+        isValidMovieIdsList(data.movieIds) &&
+        (!('itemCount' in data) || (data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 200)) &&
+        isValidEpochMs(data.createdAt) &&
+        isValidEpochMs(data.updatedAt) &&
+        data.updatedAt >= data.createdAt &&
+        (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp) &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    function isValidCollectionItem(data) {
+      return hasRequiredFields(data, ['movieId', 'addedAt']) &&
+        hasOnlyAllowedFields(data, ['movieId', 'addedAt']) &&
+        isValidMovieId(data.movieId) &&
+        isValidEpochMs(data.addedAt);
+    }
+
+    function isValidContinueWatchingItem(data) {
+      return hasRequiredFields(data, [
+          'movieId',
+          'title',
+          'source',
+          'availability',
+          'positionSec',
+          'durationSec',
+          'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'movieId',
+          'title',
+          'year',
+          'posterUrl',
+          'source',
+          'availability',
+          'positionSec',
+          'durationSec',
+          'updatedAt'
+        ]) &&
+        isValidSource(data.source) &&
+        isValidMovieId(data.movieId) &&
+        movieIdMatchesSource(data.movieId, data.source) &&
+        isNonEmptyString(data.title, 160) &&
+        isValidOptionalYear(data) &&
+        isValidOptionalPosterUrl(data) &&
+        isValidAvailability(data.availability) &&
+        data.positionSec is int && data.positionSec >= 0 && data.positionSec <= 86400 &&
+        data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400 &&
+        (data.durationSec == 0 || data.positionSec <= data.durationSec + 60) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidWatchHistoryItem(data) {
+      return hasRequiredFields(data, [
+          'movieId',
+          'title',
+          'source',
+          'availability',
+          'watchedAt',
+          'completedPercent'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'movieId',
+          'title',
+          'year',
+          'posterUrl',
+          'source',
+          'availability',
+          'watchedAt',
+          'completedPercent'
+        ]) &&
+        isValidSource(data.source) &&
+        isValidMovieId(data.movieId) &&
+        movieIdMatchesSource(data.movieId, data.source) &&
+        isNonEmptyString(data.title, 160) &&
+        isValidOptionalYear(data) &&
+        isValidOptionalPosterUrl(data) &&
+        isValidAvailability(data.availability) &&
+        isValidEpochMs(data.watchedAt) &&
+        data.completedPercent is int && data.completedPercent >= 0 && data.completedPercent <= 100;
+    }
+
+    function isValidSearchHistoryItem(data) {
+      return hasRequiredFields(data, ['query', 'searchedAt']) &&
+        hasOnlyAllowedFields(data, ['query', 'searchedAt']) &&
+        isNonEmptyString(data.query, 120) &&
+        isValidEpochMs(data.searchedAt);
+    }
+
+    // ---------------------------------------------------------------
+    // Match Rules
+    // ---------------------------------------------------------------
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isVerifiedOwner(userId) &&
+        isValidDocId(userId) &&
+        isValidUserProfile(request.resource.data) &&
+        (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time);
+      allow update: if isVerifiedOwner(userId) &&
+        isValidDocId(userId) &&
+        isValidUserProfile(request.resource.data) &&
+        isValidUpdatedTimestampOnUpdate(request.resource.data, resource.data, 'updatedAt');
+      allow delete: if isVerifiedOwner(userId) && isValidDocId(userId);
+
+      match /watchlist/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidWatchlistItem(request.resource.data) &&
+          isValidServerTimestampsOnCreate(request.resource.data, 'createdAt', 'updatedAt');
+        allow update: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidWatchlistItem(request.resource.data) &&
+          request.resource.data.movieId == resource.data.movieId &&
+          isValidServerTimestampsOnUpdate(request.resource.data, resource.data, 'createdAt', 'updatedAt');
+        allow delete: if isVerifiedOwner(userId) && isValidDocId(docId);
+      }
+
+      match /collections/{colId} {
+        allow read: if isOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+          isValidDocId(colId) &&
+          isValidMovieCollection(request.resource.data, colId) &&
+          isValidServerTimestampsOnCreate(request.resource.data, 'serverCreatedAt', 'serverUpdatedAt');
+        allow update: if isVerifiedOwner(userId) &&
+          isValidDocId(colId) &&
+          isValidMovieCollection(request.resource.data, colId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          isValidServerTimestampsOnUpdate(request.resource.data, resource.data, 'serverCreatedAt', 'serverUpdatedAt');
+        allow delete: if isVerifiedOwner(userId) && isValidDocId(colId);
+
+        match /items/{docId} {
+          allow read: if isOwner(userId);
+          allow create: if isVerifiedOwner(userId) &&
+            isValidDocId(colId) &&
+            isValidDocId(docId) &&
+            isValidCollectionItem(request.resource.data);
+          allow update: if isVerifiedOwner(userId) &&
+            isValidDocId(colId) &&
+            isValidDocId(docId) &&
+            isValidCollectionItem(request.resource.data) &&
+            request.resource.data.movieId == resource.data.movieId;
+          allow delete: if isVerifiedOwner(userId) &&
+            isValidDocId(colId) &&
+            isValidDocId(docId);
+        }
+      }
+
+      match /continueWatching/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidContinueWatchingItem(request.resource.data);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidContinueWatchingItem(request.resource.data) &&
+          request.resource.data.movieId == resource.data.movieId;
+        allow delete: if isVerifiedOwner(userId) && isValidDocId(docId);
+      }
+
+      match /watchHistory/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidWatchHistoryItem(request.resource.data);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidWatchHistoryItem(request.resource.data) &&
+          request.resource.data.movieId == resource.data.movieId;
+        allow delete: if isVerifiedOwner(userId) && isValidDocId(docId);
+      }
+
+      match /searchHistory/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidSearchHistoryItem(request.resource.data);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidDocId(docId) &&
+          isValidSearchHistoryItem(request.resource.data);
+        allow delete: if isVerifiedOwner(userId) && isValidDocId(docId);
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // Global Default-Deny Safety Net
+    // ---------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

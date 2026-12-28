@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated Empire Movies user metadata document.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": ["string", "null"], "maxLength": 500 },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["displayName"]
+    },
+    "WatchlistItem": {
+      "title": "Watchlist Item",
+      "description": "Movie saved to a user's cross-device watchlist.",
+      "type": "object",
+      "properties": {
+        "movieId": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "maxLength": 160 },
+        "year": { "type": ["number", "null"] },
+        "posterUrl": { "type": ["string", "null"], "maxLength": 600 },
+        "source": { "type": "string", "enum": ["archive", "wikimedia", "youtube", "sample"] },
+        "availability": { "type": "string", "enum": ["watch_free"] },
+        "genres": { "type": "array", "maxItems": 6 },
+        "addedAt": { "type": "number" },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["movieId", "title", "source", "availability", "addedAt"]
+    },
+    "MovieCollection": {
+      "title": "Movie Collection",
+      "description": "User-created movie folder/collection.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 200 },
+        "movieIds": { "type": "array", "maxItems": 20 },
+        "itemCount": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "serverCreatedAt": { "type": "object" },
+        "serverUpdatedAt": { "type": "object" }
+      },
+      "required": ["id", "name", "movieIds", "createdAt", "updatedAt"]
+    },
+    "CollectionItem": {
+      "title": "Collection Item",
+      "description": "Per-movie membership document inside a collection.",
+      "type": "object",
+      "properties": {
+        "movieId": { "type": "string", "maxLength": 160 },
+        "addedAt": { "type": "number" }
+      },
+      "required": ["movieId", "addedAt"]
+    },
+    "ContinueWatchingItem": {
+      "title": "Continue Watching Item",
+      "description": "Playback resume checkpoint synced across Web and Android.",
+      "type": "object",
+      "properties": {
+        "movieId": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "maxLength": 160 },
+        "year": { "type": ["number", "null"] },
+        "posterUrl": { "type": ["string", "null"], "maxLength": 600 },
+        "source": { "type": "string", "enum": ["archive", "wikimedia", "youtube", "sample"] },
+        "availability": { "type": "string", "enum": ["watch_free"] },
+        "positionSec": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["movieId", "title", "source", "availability", "positionSec", "durationSec", "updatedAt"]
+    },
+    "WatchHistoryItem": {
+      "title": "Watch History Item",
+      "description": "Recorded viewing history entry.",
+      "type": "object",
+      "properties": {
+        "movieId": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "maxLength": 160 },
+        "year": { "type": ["number", "null"] },
+        "posterUrl": { "type": ["string", "null"], "maxLength": 600 },
+        "source": { "type": "string", "enum": ["archive", "wikimedia", "youtube", "sample"] },
+        "availability": { "type": "string", "enum": ["watch_free"] },
+        "watchedAt": { "type": "number" },
+        "completedPercent": { "type": "number" }
+      },
+      "required": ["movieId", "title", "source", "availability", "watchedAt", "completedPercent"]
+    },
+    "SearchHistoryItem": {
+      "title": "Search History Item",
+      "description": "Recent user search query.",
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "maxLength": 120 },
+        "searchedAt": { "type": "number" }
+      },
+      "required": ["query", "searchedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": "UserProfile", "description": "User profile document" },
+    "/users/{userId}/watchlist/{docId}": { "schema": "WatchlistItem", "description": "User watchlist items" },
+    "/users/{userId}/collections/{docId}": { "schema": "MovieCollection", "description": "User collections" },
+    "/users/{userId}/collections/{colId}/items/{docId}": { "schema": "CollectionItem", "description": "Collection items" },
+    "/users/{userId}/continueWatching/{docId}": { "schema": "ContinueWatchingItem", "description": "Resume checkpoints" },
+    "/users/{userId}/watchHistory/{docId}": { "schema": "WatchHistoryItem", "description": "Viewing history items" },
+    "/users/{userId}/searchHistory/{docId}": { "schema": "SearchHistoryItem", "description": "Recent searches" }
+  }
+}
