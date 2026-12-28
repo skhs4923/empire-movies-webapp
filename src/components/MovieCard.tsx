@@ -1,4 +1,4 @@
-import { Film, Play, Star } from 'lucide-react';
+import { Film, Info, Play, Star } from 'lucide-react';
 import type { MovieSummary } from '../types/movie.ts';
 import { formatRuntime } from '../lib/format.ts';
 
@@ -17,6 +17,7 @@ export function MovieCard({
   progressPercent,
   compact = false,
 }: MovieCardProps) {
+  const isFree = movie.availability === 'watch_free';
   const runtime = formatRuntime(movie.runtimeSec);
 
   return (
@@ -49,10 +50,17 @@ export function MovieCard({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#111116] via-[#111116]/60 to-transparent" />
 
         <div className="absolute left-2 top-2 right-2 flex items-start justify-between gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-emerald-200 uppercase backdrop-blur-md ring-1 ring-emerald-400/35">
-            <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
-            Watch Free
-          </span>
+          {isFree ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-emerald-200 uppercase backdrop-blur-md ring-1 ring-emerald-400/35">
+              <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+              Watch Free
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-sky-200 uppercase backdrop-blur-md ring-1 ring-sky-400/35">
+              <Info className="h-2.5 w-2.5" aria-hidden="true" />
+              Info &amp; OTT
+            </span>
+          )}
           {movie.rating ? (
             <span className="inline-flex items-center gap-0.5 rounded-full bg-black/70 px-1.5 py-0.5 font-mono-tech text-[10px] font-medium text-amber-300 backdrop-blur-md">
               <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-400" aria-hidden="true" />
@@ -61,7 +69,7 @@ export function MovieCard({
           ) : null}
         </div>
 
-        {onPlay ? (
+        {onPlay && isFree ? (
           <span
             onClick={(e) => {
               e.stopPropagation();

@@ -32,7 +32,9 @@ import type {
 type TabId = 'home' | 'search' | 'library' | 'settings';
 
 const SEARCH_FILTERS = [
-  { id: 'all', label: 'All Free Films' },
+  { id: 'all', label: 'All' },
+  { id: 'free', label: 'Watch Free Now' },
+  { id: 'info', label: 'Info & Where to Watch' },
   { id: 'archive', label: 'Internet Archive' },
   { id: 'wikimedia', label: 'Wikimedia Commons' },
   { id: 'shorts', label: 'Blender Shorts' },
@@ -392,7 +394,7 @@ export function App() {
                   type="search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search public-domain films on Internet Archive & Wikimedia Commons..."
+                  placeholder="Search free classics or any movie for info & where to watch (e.g. Iron Man 3, Nosferatu)..."
                   className="accent-ring w-full rounded-2xl border border-white/10 bg-[#111116] py-3.5 pl-12 pr-4 text-sm text-white placeholder-zinc-500"
                 />
               </div>
@@ -448,27 +450,57 @@ export function App() {
                 ))}
               </div>
             ) : searchData ? (
-              searchData.results.length > 0 ? (
-                <div className="space-y-3">
-                  <p className="text-xs text-zinc-400">
-                    Showing {searchData.results.length} free titles ({searchData.sources.archive} Archive.org ·{' '}
-                    {searchData.sources.wikimedia} Wikimedia Commons)
-                  </p>
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                    {searchData.results.map((movie) => (
-                      <MovieCard
-                        key={movie.id}
-                        movie={movie}
-                        onSelect={openDetails}
-                        onPlay={playMovieDirect}
-                        progressPercent={progressMap[movie.id]}
-                      />
-                    ))}
-                  </div>
+              searchData.results.length > 0 || (searchData.infoResults?.length ?? 0) > 0 ? (
+                <div className="space-y-8">
+                  {searchData.results.length > 0 ? (
+                    <section className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-display text-lg font-bold text-white">
+                          Watch Free Now ({searchData.results.length})
+                        </h2>
+                        <p className="text-xs text-zinc-400">
+                          {searchData.sources.archive} Archive.org · {searchData.sources.wikimedia} Wikimedia Commons
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                        {searchData.results.map((movie) => (
+                          <MovieCard
+                            key={movie.id}
+                            movie={movie}
+                            onSelect={openDetails}
+                            onPlay={playMovieDirect}
+                            progressPercent={progressMap[movie.id]}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {(searchData.infoResults?.length ?? 0) > 0 ? (
+                    <section className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="font-display text-lg font-bold text-white">
+                            Movie Info &amp; Where to Watch ({searchData.infoResults.length})
+                          </h2>
+                          <p className="text-xs text-zinc-400">
+                            {searchData.omdbConfigured
+                              ? 'Plot, ratings (OMDb) & official legal watch links — not free streams'
+                              : 'Plot (Wikipedia/Wikidata) & official legal watch links — add OMDB_API_KEY on Vercel for IMDb/RT ratings'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                        {searchData.infoResults.map((movie) => (
+                          <MovieCard key={movie.id} movie={movie} onSelect={openDetails} />
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
                 </div>
               ) : (
                 <div className="rounded-2xl border border-white/[0.08] bg-[#111116] p-10 text-center text-sm text-zinc-400">
-                  No titles matched your filters. Try clearing genre/decade or searching a classic title.
+                  No titles matched your filters. Try clearing genre/decade or searching a movie title.
                 </div>
               )
             ) : null}

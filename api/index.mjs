@@ -408,12 +408,40 @@ function mapArchiveDoc(doc) {
     downloadsCount: typeof doc.downloads === "number" ? doc.downloads : null
   };
 }
+var STOP_WORDS = /* @__PURE__ */ new Set(["the", "and", "for", "with", "from", "of", "in", "on", "at", "to", "a", "an"]);
+function tokenizeTitle(raw) {
+  return raw.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((t) => t.length >= 1 && !STOP_WORDS.has(t));
+}
+function titleRelevanceScore(title, query) {
+  const tNorm = title.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const qNorm = query.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!qNorm) return 1;
+  if (tNorm === qNorm) return 100;
+  if (tNorm.includes(qNorm)) return 80;
+  const tokens = tokenizeTitle(qNorm);
+  if (!tokens.length) return 0;
+  const tWords = new Set(tNorm.split(" "));
+  let matched = 0;
+  for (const tok of tokens) {
+    if (tWords.has(tok) || tNorm.includes(tok)) matched += 1;
+  }
+  const ratio = matched / tokens.length;
+  return ratio >= 0.75 ? Math.round(ratio * 60) : 0;
+}
 async function searchArchive(query, rows = 18) {
-  const key = `ia:search:${query}:${rows}`;
+  const key = `ia:search:v2:${query}:${rows}`;
   const hit = getCached(key);
   if (hit) return hit;
-  const q = query.trim();
-  const lucene = q ? `mediatype:(movies) AND collection:(feature_films OR sci_fi_horror OR film_noir OR silent_films OR animationandcartoons OR prelinger) AND (${q.replace(/[":()]/g, " ")})` : `mediatype:(movies) AND collection:(feature_films)`;
+  const q = query.replace(/["':()\[\]\\]/g, " ").replace(/\s+/g, " ").trim();
+  const tokens = tokenizeTitle(q).slice(0, 6);
+  let clause = "";
+  if (q && tokens.length > 0) {
+    const andTitle = tokens.map((t) => `title:(${t})`).join(" AND ");
+    clause = `AND (title:("${q}") OR (${andTitle}))`;
+  } else if (q) {
+    clause = `AND title:("${q}")`;
+  }
+  const lucene = `mediatype:(movies) AND collection:(feature_films OR sci_fi_horror OR film_noir OR silent_films OR animationandcartoons OR prelinger) ${clause}`.trim();
   const params = new URLSearchParams({
     q: lucene,
     output: "json",
@@ -426,7 +454,11 @@ async function searchArchive(query, rows = 18) {
   const url = `https://archive.org/advancedsearch.php?${params.toString()}`;
   const data = await fetchJson(url);
   const mapped = (data.response?.docs ?? []).map(mapArchiveDoc).filter((m) => Boolean(m));
-  return setCached(key, mapped, 15 * 6e4);
+  const ranked = q ? mapped.map((m) => ({ item: m, score: titleRelevanceScore(m.title, q) })).filter((x) => x.score > 0).sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (b.item.downloadsCount ?? 0) - (a.item.downloadsCount ?? 0);
+  }).map((x) => x.item) : mapped;
+  return setCached(key, ranked, 15 * 6e4);
 }
 async function fetchArchiveRow(queryExpr, rows = 12) {
   const key = `ia:row:${queryExpr}:${rows}`;
@@ -733,6 +765,11 @@ async function enrichFromWikipediaAndWikidata(title, year) {
         if (Number.isFinite(durMin) && durMin > 1 && durMin < 600) {
           result.runtimeSec = Math.round(durMin * 60);
         }
+        const pubDate = claims.P577?.[0]?.mainsnak?.datavalue?.value?.time;
+        if (typeof pubDate === "string") {
+          const yMatch = pubDate.match(/(\d{4})/);
+          if (yMatch) result.year = Number(yMatch[1]);
+        }
         const labels = await fetchWikidataLabels([
           ...directorIds,
           ...castIds,
@@ -752,6 +789,57 @@ async function enrichFromWikipediaAndWikidata(title, year) {
     return setCached(key, empty, 10 * 6e4);
   }
 }
+function buildWhereToWatchLinks(title, year, imdbId) {
+  const q = year ? `${title} ${year}` : title;
+  const links = [
+    {
+      id: "justwatch-in",
+      label: "JustWatch India",
+      url: `https://www.justwatch.com/in/search?q=${encodeURIComponent(title)}`
+    },
+    {
+      id: "youtube-trailer",
+      label: "Official Trailer (YouTube)",
+      url: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${q} official trailer`)}`
+    },
+    {
+      id: "google-watch",
+      label: "Where to Watch (Google)",
+      url: `https://www.google.com/search?q=${encodeURIComponent(`where to watch ${q} India`)}`
+    },
+    {
+      id: "imdb",
+      label: "IMDb",
+      url: imdbId && /^tt\d+$/.test(imdbId) ? `https://www.imdb.com/title/${imdbId}/` : `https://www.imdb.com/find/?q=${encodeURIComponent(title)}`
+    }
+  ];
+  return links;
+}
+function mapOmdbPayload(data) {
+  const rt = data.Ratings?.find((r) => /Rotten Tomatoes/i.test(r.Source))?.Value ?? null;
+  const imdb = data.imdbRating && data.imdbRating !== "N/A" ? `${data.imdbRating}/10` : null;
+  const meta = data.Metascore && data.Metascore !== "N/A" ? `${data.Metascore}/100` : null;
+  const parsedNum = data.imdbRating && data.imdbRating !== "N/A" ? Number(data.imdbRating) : null;
+  const poster = data.Poster && data.Poster !== "N/A" && data.Poster.startsWith("https://") ? data.Poster : null;
+  const runMatch = data.Runtime?.match(/(\d+)\s*min/i);
+  const actors = data.Actors && data.Actors !== "N/A" ? data.Actors.split(",").map((a) => a.trim()).filter(Boolean) : [];
+  const genres = data.Genre && data.Genre !== "N/A" ? data.Genre.split(",").map((g) => g.trim()).filter(Boolean) : [];
+  return {
+    title: data.Title,
+    year: parseYear(data.Year),
+    ratings: { imdb, rottenTomatoes: rt, metascore: meta },
+    posterUrl: poster,
+    ratingNum: parsedNum && Number.isFinite(parsedNum) ? parsedNum : null,
+    imdbId: data.imdbID && /^tt\d+$/.test(data.imdbID) ? data.imdbID : null,
+    plot: data.Plot && data.Plot !== "N/A" ? data.Plot : null,
+    director: data.Director && data.Director !== "N/A" ? data.Director : null,
+    actors,
+    genres,
+    runtimeSec: runMatch ? Number(runMatch[1]) * 60 : null,
+    country: data.Country && data.Country !== "N/A" ? data.Country : null,
+    language: data.Language && data.Language !== "N/A" ? data.Language : null
+  };
+}
 async function fetchOptionalOmdb(title, year) {
   const apiKey = getOmdbKey();
   if (!apiKey) return null;
@@ -760,23 +848,107 @@ async function fetchOptionalOmdb(title, year) {
   const hit = getCached(key);
   if (hit !== null) return hit;
   try {
-    const params = new URLSearchParams({ apikey: apiKey, t: cleanTitle, type: "movie" });
+    const params = new URLSearchParams({ apikey: apiKey, t: cleanTitle, type: "movie", plot: "full" });
     if (year) params.set("y", String(year));
     const data = await fetchJson(`https://www.omdbapi.com/?${params.toString()}`);
     if (data.Response !== "True") return setCached(key, null, 60 * 6e4);
-    const rt = data.Ratings?.find((r) => /Rotten Tomatoes/i.test(r.Source))?.Value ?? null;
-    const imdb = data.imdbRating && data.imdbRating !== "N/A" ? `${data.imdbRating}/10` : null;
-    const meta = data.Metascore && data.Metascore !== "N/A" ? `${data.Metascore}/100` : null;
-    const parsedNum = data.imdbRating && data.imdbRating !== "N/A" ? Number(data.imdbRating) : null;
-    const poster = data.Poster && data.Poster !== "N/A" && data.Poster.startsWith("https://") ? data.Poster : null;
-    const result = {
-      ratings: { imdb, rottenTomatoes: rt, metascore: meta },
-      posterUrl: poster,
-      ratingNum: parsedNum && Number.isFinite(parsedNum) ? parsedNum : null
-    };
-    return setCached(key, result, 12 * 60 * 6e4);
+    return setCached(key, mapOmdbPayload(data), 12 * 60 * 6e4);
   } catch {
     return null;
+  }
+}
+async function fetchOmdbById(imdbId) {
+  const apiKey = getOmdbKey();
+  if (!apiKey || !/^tt\d+$/.test(imdbId)) return null;
+  const key = `omdb:id:${imdbId}`;
+  const hit = getCached(key);
+  if (hit !== null) return hit;
+  try {
+    const params = new URLSearchParams({ apikey: apiKey, i: imdbId, plot: "full" });
+    const data = await fetchJson(`https://www.omdbapi.com/?${params.toString()}`);
+    if (data.Response !== "True") return setCached(key, null, 60 * 6e4);
+    return setCached(key, mapOmdbPayload(data), 12 * 60 * 6e4);
+  } catch {
+    return null;
+  }
+}
+async function searchOmdbTitles(query) {
+  const apiKey = getOmdbKey();
+  if (!apiKey || query.trim().length < 2) return [];
+  const key = `omdb:search:${query.toLowerCase().trim()}`;
+  const hit = getCached(key);
+  if (hit) return hit;
+  try {
+    const params = new URLSearchParams({ apikey: apiKey, s: query.trim(), type: "movie" });
+    const data = await fetchJson(`https://www.omdbapi.com/?${params.toString()}`);
+    if (data.Response !== "True" || !Array.isArray(data.Search)) return [];
+    const items = data.Search.slice(0, 8).filter((s) => s.imdbID && /^tt\d+$/.test(s.imdbID)).map((s) => {
+      const year = parseYear(s.Year);
+      const poster = s.Poster && s.Poster !== "N/A" && s.Poster.startsWith("https://") ? s.Poster : null;
+      return {
+        id: `omdb:${s.imdbID}`,
+        source: "omdb",
+        sourceId: s.imdbID,
+        availability: "info_only",
+        title: s.Title,
+        year,
+        decade: toDecade(year),
+        rating: null,
+        genres: ["Info & OTT"],
+        overview: "Movie info, ratings & official legal watch links (not a free public-domain stream).",
+        posterUrl: poster,
+        backdropUrl: poster
+      };
+    });
+    return setCached(key, items, 30 * 6e4);
+  } catch {
+    return [];
+  }
+}
+async function searchWikipediaFilms(query) {
+  const q = query.trim();
+  if (q.length < 2) return [];
+  const key = `wp:searchfilms:${q.toLowerCase()}`;
+  const hit = getCached(key);
+  if (hit) return hit;
+  try {
+    const params = new URLSearchParams({
+      action: "query",
+      list: "search",
+      srsearch: `${q} film`,
+      srlimit: "5",
+      format: "json",
+      origin: "*"
+    });
+    const data = await fetchJson(`https://en.wikipedia.org/w/api.php?${params.toString()}`);
+    const candidates = (data.query?.search ?? []).filter((c) => {
+      if (/\((?:soundtrack|album|video game|novel|comic|disambiguation|ep|song)\)/i.test(c.title)) {
+        return false;
+      }
+      const text = `${c.title} ${c.snippet ?? ""}`;
+      return /film|movie|directed by/i.test(text);
+    });
+    const items = candidates.slice(0, 4).map((c) => {
+      const year = parseYear(c.title) ?? parseYear(stripHtml(c.snippet));
+      const cleanTitle = c.title.replace(/\s*\((?:\d{4}\s+)?film\)\s*$/i, "").trim();
+      return {
+        id: `info:${encodeURIComponent(c.title)}`,
+        source: "info",
+        sourceId: c.title,
+        availability: "info_only",
+        title: cleanTitle,
+        year,
+        decade: toDecade(year),
+        rating: null,
+        genres: ["Info & OTT"],
+        overview: stripHtml(c.snippet) || "Movie info & official legal watch links.",
+        posterUrl: null,
+        backdropUrl: null
+      };
+    });
+    return setCached(key, items, 30 * 6e4);
+  } catch {
+    return [];
   }
 }
 function registerMovieApiRoutes(app2) {
@@ -860,16 +1032,21 @@ function registerMovieApiRoutes(app2) {
     const decade = String(req.query.decade || "").trim();
     const genre = String(req.query.genre || "").trim().toLowerCase();
     const results = [];
+    const infoResults = [];
     const seen = /* @__PURE__ */ new Set();
+    const infoSeen = /* @__PURE__ */ new Set();
     const qLower = query.toLowerCase();
-    for (const item of CURATED_PUBLIC_DOMAIN) {
-      const matchesQ = !qLower || item.title.toLowerCase().includes(qLower) || item.overview.toLowerCase().includes(qLower) || item.genres.some((g) => g.toLowerCase().includes(qLower));
-      const matchesDecade = !decade || item.decade === decade;
-      const matchesGenre = !genre || item.genres.some((g) => g.toLowerCase().includes(genre));
-      const matchesSource = filter === "all" || filter === "free" || filter === "archive" && item.source === "archive" || filter === "shorts" && item.source === "sample";
-      if (matchesQ && matchesDecade && matchesGenre && matchesSource) {
-        results.push(item);
-        seen.add(item.id);
+    const omdbConfigured = Boolean(getOmdbKey());
+    if (filter !== "info") {
+      for (const item of CURATED_PUBLIC_DOMAIN) {
+        const matchesQ = !qLower || item.title.toLowerCase().includes(qLower) || item.overview.toLowerCase().includes(qLower) || item.genres.some((g) => g.toLowerCase().includes(qLower));
+        const matchesDecade = !decade || item.decade === decade;
+        const matchesGenre = !genre || item.genres.some((g) => g.toLowerCase().includes(genre));
+        const matchesSource = filter === "all" || filter === "free" || filter === "archive" && item.source === "archive" || filter === "shorts" && item.source === "sample";
+        if (matchesQ && matchesDecade && matchesGenre && matchesSource) {
+          results.push(item);
+          seen.add(item.id);
+        }
       }
     }
     let archiveCount = results.filter((r) => r.source === "archive").length;
@@ -905,12 +1082,42 @@ function registerMovieApiRoutes(app2) {
         })
       );
     }
+    if ((filter === "all" || filter === "info") && query) {
+      if (omdbConfigured) {
+        tasks.push(
+          searchOmdbTitles(query).then((items) => {
+            for (const m of items) {
+              const key = `${m.title.toLowerCase()}|${m.year ?? ""}`;
+              if (!infoSeen.has(key)) {
+                infoResults.push(m);
+                infoSeen.add(key);
+              }
+            }
+          }).catch(() => {
+          })
+        );
+      }
+      tasks.push(
+        searchWikipediaFilms(query).then((items) => {
+          for (const m of items) {
+            const key = `${m.title.toLowerCase()}|${m.year ?? ""}`;
+            if (!infoSeen.has(key) && infoResults.length < 10) {
+              infoResults.push(m);
+              infoSeen.add(key);
+            }
+          }
+        }).catch(() => {
+        })
+      );
+    }
     await Promise.all(tasks);
     const payload = {
       query,
       filter,
       results: results.slice(0, 60),
-      sources: { archive: archiveCount, wikimedia: wikimediaCount }
+      infoResults: infoResults.slice(0, 12),
+      omdbConfigured,
+      sources: { archive: archiveCount, wikimedia: wikimediaCount, info: infoResults.length }
     };
     res.json(payload);
   });
@@ -957,6 +1164,91 @@ ${text.replace(/\r\n/g, "\n").replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2")}`
   app2.get("/api/movie/:id", async (req, res) => {
     const rawId = String(req.params.id || "");
     try {
+      if (rawId.startsWith("omdb:")) {
+        const imdbId = rawId.slice("omdb:".length);
+        const omdb2 = await fetchOmdbById(imdbId);
+        if (!omdb2 || !omdb2.title) {
+          res.status(404).json({ error: "Movie metadata not found via OMDb." });
+          return;
+        }
+        const wp2 = await enrichFromWikipediaAndWikidata(omdb2.title, omdb2.year);
+        const castList = omdb2.actors?.length ? omdb2.actors.map((name, idx) => ({ id: `omdb-cast-${idx}`, name, role: "Cast" })) : wp2.cast;
+        const details2 = {
+          id: `omdb:${imdbId}`,
+          source: "omdb",
+          sourceId: imdbId,
+          availability: "info_only",
+          title: omdb2.title,
+          year: omdb2.year ?? null,
+          decade: toDecade(omdb2.year),
+          runtimeSec: omdb2.runtimeSec ?? wp2.runtimeSec ?? null,
+          rating: omdb2.ratingNum ?? null,
+          genres: omdb2.genres?.length ? omdb2.genres : wp2.genres,
+          overview: omdb2.plot || wp2.summary || "Movie metadata and official watch links.",
+          posterUrl: omdb2.posterUrl || wp2.posterUrl || null,
+          backdropUrl: omdb2.posterUrl || wp2.posterUrl || null,
+          director: omdb2.director || wp2.director || null,
+          cast: castList,
+          country: omdb2.country || wp2.country || null,
+          language: omdb2.language || wp2.language || null,
+          wikipediaUrl: wp2.wikipediaUrl ?? null,
+          wikidataId: wp2.wikidataId ?? null,
+          imdbId,
+          ratings: omdb2.ratings,
+          whereToWatch: buildWhereToWatchLinks(omdb2.title, omdb2.year, imdbId),
+          streams: [],
+          subtitles: [],
+          externalUrl: `https://www.imdb.com/title/${imdbId}/`,
+          related: CURATED_PUBLIC_DOMAIN.slice(0, 6),
+          attribution: "Movie info & ratings from OMDb, Wikipedia & Wikidata. Links point to legal watch providers."
+        };
+        res.setHeader("Cache-Control", "public, max-age=600");
+        res.json(details2);
+        return;
+      }
+      if (rawId.startsWith("info:")) {
+        const wikiTitle = decodeURIComponent(rawId.slice("info:".length));
+        const cleanTitle = wikiTitle.replace(/\s*\((?:\d{4}\s+)?film\)\s*$/i, "").trim();
+        const yearGuess = parseYear(wikiTitle);
+        const [wp2, omdb2] = await Promise.all([
+          enrichFromWikipediaAndWikidata(wikiTitle, yearGuess),
+          fetchOptionalOmdb(cleanTitle, yearGuess)
+        ]);
+        const finalTitle = omdb2?.title || cleanTitle;
+        const finalYear = omdb2?.year ?? yearGuess ?? wp2.year ?? null;
+        const details2 = {
+          id: rawId,
+          source: "info",
+          sourceId: wikiTitle,
+          availability: "info_only",
+          title: finalTitle,
+          year: finalYear,
+          decade: toDecade(finalYear),
+          runtimeSec: omdb2?.runtimeSec ?? wp2.runtimeSec ?? null,
+          rating: omdb2?.ratingNum ?? null,
+          genres: omdb2?.genres?.length ? omdb2.genres : wp2.genres.length ? wp2.genres : ["Info & OTT"],
+          overview: wp2.summary || omdb2?.plot || "Movie metadata and official watch links.",
+          posterUrl: omdb2?.posterUrl || wp2.posterUrl || null,
+          backdropUrl: omdb2?.posterUrl || wp2.posterUrl || null,
+          director: omdb2?.director || wp2.director || null,
+          cast: omdb2?.actors?.length ? omdb2.actors.map((name, idx) => ({ id: `omdb-cast-${idx}`, name, role: "Cast" })) : wp2.cast,
+          country: omdb2?.country || wp2.country || null,
+          language: omdb2?.language || wp2.language || null,
+          wikipediaUrl: wp2.wikipediaUrl ?? null,
+          wikidataId: wp2.wikidataId ?? null,
+          imdbId: omdb2?.imdbId ?? null,
+          ratings: omdb2?.ratings ?? null,
+          whereToWatch: buildWhereToWatchLinks(finalTitle, finalYear, omdb2?.imdbId),
+          streams: [],
+          subtitles: [],
+          externalUrl: wp2.wikipediaUrl ?? null,
+          related: CURATED_PUBLIC_DOMAIN.slice(0, 6),
+          attribution: "Movie info from Wikipedia & Wikidata (plus OMDb ratings when configured). Links point to legal watch providers."
+        };
+        res.setHeader("Cache-Control", "public, max-age=600");
+        res.json(details2);
+        return;
+      }
       const seed = CURATED_PUBLIC_DOMAIN.find((m) => m.id === rawId || m.sourceId === rawId);
       if (seed && seed.directStreams) {
         const [wp2, omdb2] = await Promise.all([

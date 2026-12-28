@@ -1,6 +1,12 @@
-export type ContentSource = 'archive' | 'wikimedia' | 'youtube' | 'sample';
+export type ContentSource = 'archive' | 'wikimedia' | 'youtube' | 'sample' | 'info' | 'omdb';
 
-export type AvailabilityType = 'watch_free';
+export type AvailabilityType = 'watch_free' | 'info_only';
+
+export interface WhereToWatchLink {
+  id: string;
+  label: string;
+  url: string;
+}
 
 export interface PlayableStream {
   id: string;
@@ -65,7 +71,9 @@ export interface MovieDetails extends MovieSummary {
   externalUrl?: string | null;
   wikipediaUrl?: string | null;
   wikidataId?: string | null;
+  imdbId?: string | null;
   ratings?: RatingsBundle | null;
+  whereToWatch?: WhereToWatchLink[];
   related: MovieSummary[];
   attribution?: string | null;
 }
@@ -90,9 +98,12 @@ export interface SearchResponse {
   query: string;
   filter: string;
   results: MovieSummary[];
+  infoResults: MovieSummary[];
+  omdbConfigured: boolean;
   sources: {
     archive: number;
     wikimedia: number;
+    info: number;
   };
 }
 
